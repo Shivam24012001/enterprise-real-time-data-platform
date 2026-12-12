@@ -11,8 +11,9 @@ so tests can insert freely without cleaning up.
 """
 
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 import psycopg
 import pytest
@@ -20,14 +21,17 @@ from psycopg import sql
 
 from enterprise_platform.simulator.fake_pii import FakePII
 
+IST = ZoneInfo("Asia/Kolkata")
+
 LENDING_TABLES = {
     "customers",
     "loan_applications",
     "loans",
     "emi_schedule",
     "nach_mandates",
+    "repayments",
 }
-# Add each table here as you write its migration, e.g. "repayments".
+# Add each table here as you write its migration, e.g. "bounces".
 
 
 # --- helpers -----------------------------------------------------------------
@@ -673,3 +677,111 @@ def test_mandate_needs_an_existing_loan(db):
     with violates(db, "fk_nach_mandates_loan"):
         row = mandate_row(loan_id=999_999)
         insert(db, "nach_mandates", row, returning="mandate_id")
+
+
+# --- repayments ----------------------------------------------------------------
+
+
+@pytest.fixture
+def mandate_id(db, loan_id) -> int:
+    return insert(db, "nach_mandates", mandate_row(loan_id), returning="mandate_id")
+
+
+def repayment_row(loan_id: int, nach_mandate: int | None, **overrides) -> dict:
+    """EMI 1 collected by NACH on 5 Feb 2026, 10:00 IST.
+
+    The mandate parameter is not called mandate_id, so a test can still
+    override the column with mandate_id=None.
+    """
+    row = {
+        "loan_id": loan_id,
+        "mandate_id": nach_mandate,
+        "channel": "nach",
+        "amount": Decimal("33735.00"),
+        "paid_at": datetime(2026, 2, 5, 10, 0, tzinfo=IST),
+        "external_ref": "NPCI-20260205-000001",
+    }
+    row.update(overrides)
+    return row
+
+
+REPAYMENT_ACCEPTED = [
+    pytest.param({}, id="nach_with_mandate"),
+    pytest.param({"channel": "upi", "mandate_id": None}, id="upi"),
+    pytest.param({"channel": "neft", "mandate_id": None}, id="neft"),
+    pytest.param({"channel": "cash", "mandate_id": None}, id="cash"),
+    pytest.param({"amount": Decimal("500.00")}, id="part_payment"),
+]
+
+
+@pytest.mark.parametrize("override", REPAYMENT_ACCEPTED)
+def test_valid_repayments_are_accepted(db, loan_id, mandate_id, override):
+    row = repayment_row(loan_id, mandate_id, **override)
+
+    assert insert(db, "repayments", row, returning="repayment_id") > 0
+
+
+REPAYMENT_REJECTIONS = [
+    pytest.param(
+        {"channel": "cheque", "mandate_id": None},
+        "ck_repayments_channel",
+        id="unknown_channel",
+    ),
+    pytest.param(
+        {"mandate_id": None},
+        "ck_repayments_mandate_iff_nach",
+        id="nach_without_mandate",
+    ),
+    pytest.param(
+        {"channel": "upi"},
+        "ck_repayments_mandate_iff_nach",
+        id="upi_with_mandate",
+    ),
+    pytest.param(
+        {"amount": Decimal(0)}, "ck_repayments_amount_positive", id="zero_amount"
+    ),
+]
+
+
+@pytest.mark.parametrize(("override", "constraint"), REPAYMENT_REJECTIONS)
+def test_bad_repayments_are_rejected(db, loan_id, mandate_id, override, constraint):
+    with violates(db, constraint):
+        row = repayment_row(loan_id, mandate_id, **override)
+        insert(db, "repayments", row, returning="repayment_id")
+
+
+def test_same_payment_arriving_twice_is_rejected(db, loan_id, mandate_id):
+    """A retried bank callback must not count the same EMI twice."""
+    insert(
+        db, "repayments", repayment_row(loan_id, mandate_id), returning="repayment_id"
+    )
+
+    with violates(db, "uq_repayments_external_ref"):
+        row = repayment_row(loan_id, mandate_id)
+        insert(db, "repayments", row, returning="repayment_id")
+
+
+def test_mandate_must_belong_to_the_same_loan(db, customer_id, loan_id):
+    other_application = insert(
+        db,
+        "loan_applications",
+        application_row(customer_id),
+        returning="application_id",
+    )
+    other_loan = insert(db, "loans", loan_row(other_application), returning="loan_id")
+    other_mandate = insert(
+        db,
+        "nach_mandates",
+        mandate_row(other_loan, umrn="ICIC7021807230034210"),
+        returning="mandate_id",
+    )
+
+    with violates(db, "fk_repayments_mandate_same_loan"):
+        row = repayment_row(loan_id, other_mandate)  # loan 1, but loan 2's mandate
+        insert(db, "repayments", row, returning="repayment_id")
+
+
+def test_repayment_needs_an_existing_loan(db):
+    with violates(db, "fk_repayments_loan"):
+        row = repayment_row(999_999, None, channel="upi")
+        insert(db, "repayments", row, returning="repayment_id")
