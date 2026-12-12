@@ -30,8 +30,9 @@ LENDING_TABLES = {
     "emi_schedule",
     "nach_mandates",
     "repayments",
+    "bounces",
+    "collections",
 }
-# Add each table here as you write its migration, e.g. "bounces".
 
 
 # --- helpers -----------------------------------------------------------------
@@ -785,3 +786,212 @@ def test_repayment_needs_an_existing_loan(db):
     with violates(db, "fk_repayments_loan"):
         row = repayment_row(999_999, None, channel="upi")
         insert(db, "repayments", row, returning="repayment_id")
+
+
+# --- bounces -------------------------------------------------------------------
+
+
+@pytest.fixture
+def instalment_no(db, loan_id) -> int:
+    insert(db, "emi_schedule", emi_row(loan_id), returning="instalment_no")
+    return 1
+
+
+def bounce_row(loan_id: int, nach_mandate: int, **overrides) -> dict:
+    """EMI 1 presented on 5 Feb 2026 and bounced for lack of funds."""
+    row = {
+        "loan_id": loan_id,
+        "instalment_no": 1,
+        "mandate_id": nach_mandate,
+        "presented_on": date(2026, 2, 5),
+        "reason_code": "insufficient_funds",
+        "bounce_charge": Decimal("590.00"),
+    }
+    row.update(overrides)
+    return row
+
+
+REASON_CODES = [
+    "insufficient_funds",
+    "account_closed",
+    "mandate_cancelled",
+    "signature_mismatch",
+    "technical",
+]
+
+
+@pytest.mark.parametrize("reason_code", REASON_CODES)
+def test_every_reason_code_is_accepted(
+    db, loan_id, mandate_id, instalment_no, reason_code
+):
+    row = bounce_row(loan_id, mandate_id, reason_code=reason_code)
+
+    assert insert(db, "bounces", row, returning="bounce_id") > 0
+
+
+def test_waived_bounce_charge_is_accepted(db, loan_id, mandate_id, instalment_no):
+    row = bounce_row(loan_id, mandate_id, bounce_charge=Decimal(0))
+
+    assert insert(db, "bounces", row, returning="bounce_id") > 0
+
+
+BOUNCE_REJECTIONS = [
+    pytest.param(
+        {"reason_code": "unknown"}, "ck_bounces_reason_code", id="unknown_reason"
+    ),
+    pytest.param(
+        {"bounce_charge": Decimal("-1.00")},
+        "ck_bounces_charge_non_negative",
+        id="negative_charge",
+    ),
+]
+
+
+@pytest.mark.parametrize(("override", "constraint"), BOUNCE_REJECTIONS)
+def test_bad_bounces_are_rejected(
+    db, loan_id, mandate_id, instalment_no, override, constraint
+):
+    with violates(db, constraint):
+        row = bounce_row(loan_id, mandate_id, **override)
+        insert(db, "bounces", row, returning="bounce_id")
+
+
+def test_same_emi_can_bounce_again_when_presented_again(
+    db, loan_id, mandate_id, instalment_no
+):
+    insert(db, "bounces", bounce_row(loan_id, mandate_id), returning="bounce_id")
+    again = bounce_row(loan_id, mandate_id, presented_on=date(2026, 2, 12))
+
+    assert insert(db, "bounces", again, returning="bounce_id") > 0
+
+
+def test_same_presentation_recorded_twice_is_rejected(
+    db, loan_id, mandate_id, instalment_no
+):
+    insert(db, "bounces", bounce_row(loan_id, mandate_id), returning="bounce_id")
+
+    with violates(db, "uq_bounces_instalment_presentation"):
+        insert(db, "bounces", bounce_row(loan_id, mandate_id), returning="bounce_id")
+
+
+def test_bounce_needs_an_instalment_of_the_schedule(
+    db, loan_id, mandate_id, instalment_no
+):
+    with violates(db, "fk_bounces_instalment"):
+        row = bounce_row(loan_id, mandate_id, instalment_no=9)  # not in schedule
+        insert(db, "bounces", row, returning="bounce_id")
+
+
+def test_bounce_mandate_must_belong_to_the_same_loan(
+    db, customer_id, loan_id, instalment_no
+):
+    other_application = insert(
+        db,
+        "loan_applications",
+        application_row(customer_id),
+        returning="application_id",
+    )
+    other_loan = insert(db, "loans", loan_row(other_application), returning="loan_id")
+    other_mandate = insert(
+        db,
+        "nach_mandates",
+        mandate_row(other_loan, umrn="ICIC7021807230034210"),
+        returning="mandate_id",
+    )
+
+    with violates(db, "fk_bounces_mandate_same_loan"):
+        row = bounce_row(loan_id, other_mandate)
+        insert(db, "bounces", row, returning="bounce_id")
+
+
+def test_bounce_needs_a_mandate(db, loan_id, instalment_no):
+    row = bounce_row(loan_id, None)
+
+    with pytest.raises(psycopg.errors.NotNullViolation), db.transaction():
+        insert(db, "bounces", row, returning="bounce_id")
+
+
+# --- collections ---------------------------------------------------------------
+
+
+def collection_row(loan_id: int, **overrides) -> dict:
+    """A call on 7 Mar 2026, 11:00 IST: the borrower promises to pay on the 10th."""
+    row = {
+        "loan_id": loan_id,
+        "contacted_at": datetime(2026, 3, 7, 11, 0, tzinfo=IST),
+        "channel": "call",
+        "outcome": "promise_to_pay",
+        "promised_date": date(2026, 3, 10),
+    }
+    row.update(overrides)
+    return row
+
+
+COLLECTION_ACCEPTED = [
+    pytest.param({}, id="promise_to_pay"),
+    pytest.param({"promised_date": date(2026, 3, 7)}, id="promise_for_today"),
+    pytest.param({"outcome": "no_answer", "promised_date": None}, id="no_answer"),
+    pytest.param({"outcome": "paid", "promised_date": None}, id="paid"),
+    pytest.param(
+        {"channel": "field_visit", "outcome": "refused", "promised_date": None},
+        id="field_visit_refused",
+    ),
+    pytest.param(
+        {"channel": "sms", "outcome": "wrong_number", "promised_date": None},
+        id="sms_wrong_number",
+    ),
+]
+
+
+@pytest.mark.parametrize("override", COLLECTION_ACCEPTED)
+def test_valid_collections_are_accepted(db, loan_id, override):
+    row = collection_row(loan_id, **override)
+
+    assert insert(db, "collections", row, returning="collection_id") > 0
+
+
+COLLECTION_REJECTIONS = [
+    pytest.param({"channel": "email"}, "ck_collections_channel", id="unknown_channel"),
+    pytest.param(
+        {"outcome": "maybe", "promised_date": None},
+        "ck_collections_outcome",
+        id="unknown_outcome",
+    ),
+    pytest.param(
+        {"promised_date": None},
+        "ck_collections_promised_date_iff_ptp",
+        id="promise_without_date",
+    ),
+    pytest.param(
+        {"outcome": "no_answer"},
+        "ck_collections_promised_date_iff_ptp",
+        id="date_without_promise",
+    ),
+    pytest.param(
+        {"promised_date": date(2026, 3, 6)},
+        "ck_collections_promise_not_in_past",
+        id="promise_before_the_call",
+    ),
+    pytest.param(
+        # 00:30 IST on 11 Mar is still 10 Mar in UTC; in India the 10th is gone.
+        {
+            "contacted_at": datetime(2026, 3, 11, 0, 30, tzinfo=IST),
+            "promised_date": date(2026, 3, 10),
+        },
+        "ck_collections_promise_not_in_past",
+        id="past_in_ist_after_midnight",
+    ),
+]
+
+
+@pytest.mark.parametrize(("override", "constraint"), COLLECTION_REJECTIONS)
+def test_bad_collections_are_rejected(db, loan_id, override, constraint):
+    with violates(db, constraint):
+        row = collection_row(loan_id, **override)
+        insert(db, "collections", row, returning="collection_id")
+
+
+def test_collection_needs_an_existing_loan(db):
+    with violates(db, "fk_collections_loan"):
+        row = collection_row(999_999)
+        insert(db, "collections", row, returning="collection_id")
