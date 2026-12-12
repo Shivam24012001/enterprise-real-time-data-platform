@@ -20,8 +20,8 @@ from psycopg import sql
 
 from enterprise_platform.simulator.fake_pii import FakePII
 
-LENDING_TABLES = {"customers", "loan_applications"}
-# Add each table here as you write its migration, e.g. "loans".
+LENDING_TABLES = {"customers", "loan_applications", "loans"}
+# Add each table here as you write its migration, e.g. "emi_schedule".
 
 
 # --- helpers -----------------------------------------------------------------
@@ -297,3 +297,114 @@ def test_customer_with_applications_cannot_be_deleted(db, customer_id):
         db.execute(
             "DELETE FROM lending.customers WHERE customer_id = %s", (customer_id,)
         )
+
+
+# --- loans -------------------------------------------------------------------
+
+
+@pytest.fixture
+def application_id(db, customer_id) -> int:
+    row = application_row(customer_id)
+    return insert(db, "loan_applications", row, returning="application_id")
+
+
+def loan_row(application_id: int, **overrides) -> dict:
+    """A valid, active loan disbursed on 15 Jan 2026."""
+    row = {
+        "application_id": application_id,
+        "principal": Decimal("2500000.00"),
+        "annual_rate_pct": Decimal("10.50"),
+        "tenure_months": 120,
+        "emi_amount": Decimal("33735.00"),
+        "disbursed_on": date(2026, 1, 15),
+        "first_emi_date": date(2026, 2, 5),
+        "status": "active",
+        "closed_on": None,
+    }
+    row.update(overrides)
+    return row
+
+
+LOAN_ACCEPTED = [
+    pytest.param({}, id="active"),
+    pytest.param({"status": "closed", "closed_on": date(2036, 1, 5)}, id="closed"),
+    pytest.param(
+        {"status": "written_off", "closed_on": date(2027, 6, 30)}, id="written_off"
+    ),
+    pytest.param(
+        {"status": "closed", "closed_on": date(2026, 1, 15)},
+        id="closed_on_disbursal_day",
+    ),
+    pytest.param({"annual_rate_pct": Decimal("0.01")}, id="rate_0_01"),
+    pytest.param({"annual_rate_pct": Decimal("49.99")}, id="rate_49_99"),
+]
+
+
+@pytest.mark.parametrize("override", LOAN_ACCEPTED)
+def test_valid_loans_are_accepted(db, application_id, override):
+    row = loan_row(application_id, **override)
+
+    assert insert(db, "loans", row, returning="loan_id") > 0
+
+
+LOAN_REJECTIONS = [
+    pytest.param(
+        {"principal": Decimal(0)}, "ck_loans_principal_positive", id="zero_principal"
+    ),
+    pytest.param({"annual_rate_pct": Decimal(0)}, "ck_loans_rate_range", id="rate_0"),
+    pytest.param({"annual_rate_pct": Decimal(50)}, "ck_loans_rate_range", id="rate_50"),
+    pytest.param({"tenure_months": 0}, "ck_loans_tenure_positive", id="zero_tenure"),
+    pytest.param({"emi_amount": Decimal(0)}, "ck_loans_emi_positive", id="zero_emi"),
+    pytest.param(
+        {"first_emi_date": date(2026, 1, 15)},
+        "ck_loans_first_emi_after_disbursal",
+        id="first_emi_on_disbursal_day",
+    ),
+    pytest.param(
+        # closed_on is set too, so ONLY the status rule breaks (not the iff rule)
+        {"status": "foreclosed", "closed_on": date(2027, 1, 1)},
+        "ck_loans_status",
+        id="unknown_status",
+    ),
+    pytest.param(
+        {"closed_on": date(2027, 1, 1)},
+        "ck_loans_closed_on_iff_ended",
+        id="active_with_closed_on",
+    ),
+    pytest.param(
+        {"status": "closed"},
+        "ck_loans_closed_on_iff_ended",
+        id="closed_without_closed_on",
+    ),
+    pytest.param(
+        {"status": "closed", "closed_on": date(2026, 1, 10)},
+        "ck_loans_closed_after_disbursal",
+        id="closed_before_disbursal",
+    ),
+]
+
+
+@pytest.mark.parametrize(("override", "constraint"), LOAN_REJECTIONS)
+def test_bad_loans_are_rejected(db, application_id, override, constraint):
+    with violates(db, constraint):
+        insert(db, "loans", loan_row(application_id, **override), returning="loan_id")
+
+
+def test_one_application_cannot_get_two_loans(db, application_id):
+    insert(db, "loans", loan_row(application_id), returning="loan_id")
+
+    with violates(db, "uq_loans_application_id"):
+        insert(db, "loans", loan_row(application_id), returning="loan_id")
+
+
+def test_loan_needs_an_existing_application(db):
+    with violates(db, "fk_loans_application"):
+        insert(db, "loans", loan_row(application_id=999_999), returning="loan_id")
+
+
+def test_rate_column_cannot_hold_more_than_999_99(db, application_id):
+    """NUMERIC(5,2) is a rule too: the value is refused before any CHECK runs."""
+    row = loan_row(application_id, annual_rate_pct=Decimal("1000.00"))
+
+    with pytest.raises(psycopg.errors.NumericValueOutOfRange), db.transaction():
+        insert(db, "loans", row, returning="loan_id")
