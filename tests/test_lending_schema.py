@@ -20,8 +20,8 @@ from psycopg import sql
 
 from enterprise_platform.simulator.fake_pii import FakePII
 
-LENDING_TABLES = {"customers", "loan_applications", "loans"}
-# Add each table here as you write its migration, e.g. "emi_schedule".
+LENDING_TABLES = {"customers", "loan_applications", "loans", "emi_schedule"}
+# Add each table here as you write its migration, e.g. "nach_mandates".
 
 
 # --- helpers -----------------------------------------------------------------
@@ -408,3 +408,122 @@ def test_rate_column_cannot_hold_more_than_999_99(db, application_id):
 
     with pytest.raises(psycopg.errors.NumericValueOutOfRange), db.transaction():
         insert(db, "loans", row, returning="loan_id")
+
+
+# --- emi_schedule --------------------------------------------------------------
+
+
+@pytest.fixture
+def loan_id(db, application_id) -> int:
+    return insert(db, "loans", loan_row(application_id), returning="loan_id")
+
+
+def emi_row(loan_id: int, **overrides) -> dict:
+    """Instalment 1 of the standard loan: 11,860 principal + 21,875 interest."""
+    row = {
+        "loan_id": loan_id,
+        "instalment_no": 1,
+        "due_date": date(2026, 2, 5),
+        "principal_due": Decimal("11860.00"),
+        "interest_due": Decimal("21875.00"),
+    }
+    row.update(overrides)
+    return row
+
+
+def test_emi_due_is_principal_plus_interest(db, loan_id):
+    emi_due = insert(db, "emi_schedule", emi_row(loan_id), returning="emi_due")
+
+    assert emi_due == Decimal("33735.00")
+
+
+def test_emi_due_follows_an_update(db, loan_id):
+    insert(db, "emi_schedule", emi_row(loan_id), returning="emi_due")
+
+    (emi_due,) = db.execute(
+        "UPDATE lending.emi_schedule SET interest_due = 0"
+        " WHERE loan_id = %s AND instalment_no = 1 RETURNING emi_due",
+        (loan_id,),
+    ).fetchone()
+
+    assert emi_due == Decimal("11860.00")
+
+
+def test_emi_due_cannot_be_written_directly(db, loan_id):
+    row = emi_row(loan_id, emi_due=Decimal("1.00"))
+
+    with pytest.raises(psycopg.errors.GeneratedAlways), db.transaction():
+        insert(db, "emi_schedule", row, returning="emi_due")
+
+
+EMI_ACCEPTED = [
+    pytest.param({"principal_due": Decimal(0)}, id="interest_only_month"),
+    pytest.param({"interest_due": Decimal(0)}, id="zero_interest"),
+]
+
+
+@pytest.mark.parametrize("override", EMI_ACCEPTED)
+def test_valid_instalments_are_accepted(db, loan_id, override):
+    row = emi_row(loan_id, **override)
+
+    assert insert(db, "emi_schedule", row, returning="emi_due") >= 0
+
+
+EMI_REJECTIONS = [
+    pytest.param(
+        {"instalment_no": 0},
+        "ck_emi_schedule_instalment_no_positive",
+        id="instalment_0",
+    ),
+    pytest.param(
+        {"principal_due": Decimal("-1.00")},
+        "ck_emi_schedule_principal_due_non_negative",
+        id="negative_principal",
+    ),
+    pytest.param(
+        {"interest_due": Decimal("-1.00")},
+        "ck_emi_schedule_interest_due_non_negative",
+        id="negative_interest",
+    ),
+]
+
+
+@pytest.mark.parametrize(("override", "constraint"), EMI_REJECTIONS)
+def test_bad_instalments_are_rejected(db, loan_id, override, constraint):
+    with violates(db, constraint):
+        insert(db, "emi_schedule", emi_row(loan_id, **override), returning="emi_due")
+
+
+def test_same_instalment_number_twice_is_rejected(db, loan_id):
+    insert(db, "emi_schedule", emi_row(loan_id), returning="emi_due")
+
+    with violates(db, "pk_emi_schedule"):
+        row = emi_row(loan_id, due_date=date(2026, 3, 5))
+        insert(db, "emi_schedule", row, returning="emi_due")
+
+
+def test_two_instalments_cannot_share_a_due_date(db, loan_id):
+    insert(db, "emi_schedule", emi_row(loan_id), returning="emi_due")
+
+    with violates(db, "uq_emi_schedule_loan_due_date"):
+        row = emi_row(loan_id, instalment_no=2)
+        insert(db, "emi_schedule", row, returning="emi_due")
+
+
+def test_every_loan_has_its_own_instalment_1(db, customer_id, loan_id):
+    """The key is (loan_id, instalment_no), not instalment_no alone."""
+    second_application = insert(
+        db,
+        "loan_applications",
+        application_row(customer_id),
+        returning="application_id",
+    )
+    second_loan = insert(db, "loans", loan_row(second_application), returning="loan_id")
+
+    insert(db, "emi_schedule", emi_row(loan_id), returning="emi_due")
+    insert(db, "emi_schedule", emi_row(second_loan), returning="emi_due")
+
+
+def test_instalment_needs_an_existing_loan(db):
+    with violates(db, "fk_emi_schedule_loan"):
+        insert(db, "emi_schedule", emi_row(loan_id=999_999), returning="emi_due")
