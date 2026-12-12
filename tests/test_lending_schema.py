@@ -20,8 +20,14 @@ from psycopg import sql
 
 from enterprise_platform.simulator.fake_pii import FakePII
 
-LENDING_TABLES = {"customers", "loan_applications", "loans", "emi_schedule"}
-# Add each table here as you write its migration, e.g. "nach_mandates".
+LENDING_TABLES = {
+    "customers",
+    "loan_applications",
+    "loans",
+    "emi_schedule",
+    "nach_mandates",
+}
+# Add each table here as you write its migration, e.g. "repayments".
 
 
 # --- helpers -----------------------------------------------------------------
@@ -97,6 +103,30 @@ def test_every_table_with_updated_at_has_the_trigger(db):
 
     expected = {f"trg_{table}_updated_at" for (table,) in with_column}
     assert expected <= {name for (name,) in triggers}
+
+
+def test_every_foreign_key_has_an_index(db):
+    """Postgres does not index FK columns by itself. Without an index, joins and
+    "all rows of parent X" read the whole table, and deleting a parent row
+    scans the child table. The FK columns must be the leading columns of some
+    full (non-partial) index."""
+    missing = db.execute(
+        """
+        SELECT c.conname
+        FROM pg_constraint c
+        WHERE c.contype = 'f'
+          AND c.connamespace = 'lending'::regnamespace
+          AND NOT EXISTS (
+              SELECT 1
+              FROM pg_index i
+              WHERE i.indrelid = c.conrelid
+                AND i.indpred IS NULL
+                AND (i.indkey::int2[])[0:cardinality(c.conkey) - 1] = c.conkey
+          )
+        """
+    ).fetchall()
+
+    assert [name for (name,) in missing] == []
 
 
 # --- customers ---------------------------------------------------------------
@@ -527,3 +557,119 @@ def test_every_loan_has_its_own_instalment_1(db, customer_id, loan_id):
 def test_instalment_needs_an_existing_loan(db):
     with violates(db, "fk_emi_schedule_loan"):
         insert(db, "emi_schedule", emi_row(loan_id=999_999), returning="emi_due")
+
+
+# --- nach_mandates -------------------------------------------------------------
+
+
+def mandate_row(loan_id: int, **overrides) -> dict:
+    """An active NACH mandate on an HDFC account."""
+    row = {
+        "loan_id": loan_id,
+        "umrn": "HDFC7021807230034209",
+        "bank_ifsc": "HDFC0001234",
+        "max_amount": Decimal("50000.00"),
+        "status": "active",
+        "registered_on": date(2026, 1, 14),
+    }
+    row.update(overrides)
+    return row
+
+
+MANDATE_ACCEPTED = [
+    pytest.param({}, id="active"),
+    pytest.param({"status": "pending"}, id="pending"),
+    pytest.param({"status": "cancelled"}, id="cancelled"),
+    pytest.param({"bank_ifsc": "SBIN0ABC123"}, id="ifsc_with_letters_at_end"),
+]
+
+
+@pytest.mark.parametrize("override", MANDATE_ACCEPTED)
+def test_valid_mandates_are_accepted(db, loan_id, override):
+    row = mandate_row(loan_id, **override)
+
+    assert insert(db, "nach_mandates", row, returning="mandate_id") > 0
+
+
+MANDATE_REJECTIONS = [
+    pytest.param(
+        {"umrn": "hdfc7021807230034209"},
+        "ck_nach_mandates_umrn_format",
+        id="umrn_lowercase",
+    ),
+    pytest.param(
+        {"umrn": "HDFC702180723003420"},
+        "ck_nach_mandates_umrn_format",
+        id="umrn_19_chars",
+    ),
+    pytest.param(
+        {"bank_ifsc": "HDFC1001234"},
+        "ck_nach_mandates_ifsc_format",
+        id="ifsc_fifth_char_not_zero",
+    ),
+    pytest.param(
+        {"bank_ifsc": "HDFC00012345"},
+        "ck_nach_mandates_ifsc_format",
+        id="ifsc_12_chars",
+    ),
+    pytest.param(
+        {"max_amount": Decimal(0)},
+        "ck_nach_mandates_max_amount_positive",
+        id="zero_max_amount",
+    ),
+    pytest.param({"status": "expired"}, "ck_nach_mandates_status", id="bad_status"),
+]
+
+
+@pytest.mark.parametrize(("override", "constraint"), MANDATE_REJECTIONS)
+def test_bad_mandates_are_rejected(db, loan_id, override, constraint):
+    with violates(db, constraint):
+        row = mandate_row(loan_id, **override)
+        insert(db, "nach_mandates", row, returning="mandate_id")
+
+
+def test_umrn_is_unique(db, loan_id):
+    insert(db, "nach_mandates", mandate_row(loan_id), returning="mandate_id")
+
+    with violates(db, "uq_nach_mandates_umrn"):
+        row = mandate_row(loan_id, status="cancelled")  # same UMRN
+        insert(db, "nach_mandates", row, returning="mandate_id")
+
+
+def test_only_one_active_mandate_per_loan(db, loan_id):
+    insert(db, "nach_mandates", mandate_row(loan_id), returning="mandate_id")
+
+    with violates(db, "uq_nach_mandates_one_active_per_loan"):
+        row = mandate_row(loan_id, umrn="ICIC7021807230034210")
+        insert(db, "nach_mandates", row, returning="mandate_id")
+
+
+def test_old_cancelled_mandates_can_stay_next_to_the_active_one(db, loan_id):
+    umrns = ["ICIC0000000000000001", "ICIC0000000000000002"]
+    for umrn in umrns:
+        row = mandate_row(loan_id, umrn=umrn, status="cancelled")
+        insert(db, "nach_mandates", row, returning="mandate_id")
+    insert(db, "nach_mandates", mandate_row(loan_id), returning="mandate_id")
+
+    (count,) = db.execute(
+        "SELECT count(*) FROM lending.nach_mandates WHERE loan_id = %s", (loan_id,)
+    ).fetchone()
+    assert count == 3
+
+
+def test_activating_a_second_mandate_is_rejected(db, loan_id):
+    insert(db, "nach_mandates", mandate_row(loan_id), returning="mandate_id")
+    pending = mandate_row(loan_id, umrn="ICIC7021807230034210", status="pending")
+    pending_id = insert(db, "nach_mandates", pending, returning="mandate_id")
+
+    with violates(db, "uq_nach_mandates_one_active_per_loan"):
+        db.execute(
+            "UPDATE lending.nach_mandates SET status = 'active' WHERE mandate_id = %s",
+            (pending_id,),
+        )
+
+
+def test_mandate_needs_an_existing_loan(db):
+    with violates(db, "fk_nach_mandates_loan"):
+        row = mandate_row(loan_id=999_999)
+        insert(db, "nach_mandates", row, returning="mandate_id")
