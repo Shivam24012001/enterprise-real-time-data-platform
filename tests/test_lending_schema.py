@@ -1,0 +1,299 @@
+"""Tests for the lending schema (E1-1). One section per table.
+
+Pattern for every constraint:
+    1. build a row that is valid in every way (customer_row, ...),
+    2. break exactly ONE thing with an override,
+    3. check Postgres rejects it with the constraint NAME you expect.
+Checking the name (not just "some error") proves the right rule fired.
+
+Needs Postgres. Each test runs inside a transaction that is rolled back,
+so tests can insert freely without cleaning up.
+"""
+
+from contextlib import contextmanager
+from datetime import date
+from decimal import Decimal
+
+import psycopg
+import pytest
+from psycopg import sql
+
+from enterprise_platform.simulator.fake_pii import FakePII
+
+LENDING_TABLES = {"customers", "loan_applications"}
+# Add each table here as you write its migration, e.g. "loans".
+
+
+# --- helpers -----------------------------------------------------------------
+
+
+def insert(conn: psycopg.Connection, table: str, row: dict, returning: str):
+    """INSERT one row into lending.<table> and return the `returning` column."""
+    query = sql.SQL(
+        "INSERT INTO lending.{table} ({columns}) VALUES ({values}) RETURNING {ret}"
+    ).format(
+        table=sql.Identifier(table),
+        columns=sql.SQL(", ").join(map(sql.Identifier, row)),
+        values=sql.SQL(", ").join(sql.Placeholder() * len(row)),
+        ret=sql.Identifier(returning),
+    )
+    return conn.execute(query, list(row.values())).fetchone()[0]
+
+
+@contextmanager
+def violates(conn: psycopg.Connection, constraint: str):
+    """Assert the statements inside the block break `constraint`.
+
+    The inner transaction is a SAVEPOINT: the failed statement is undone, but
+    the test's outer transaction stays usable for the next statement.
+    """
+    with pytest.raises(psycopg.errors.IntegrityError) as caught, conn.transaction():
+        yield
+    assert caught.value.diag.constraint_name == constraint
+
+
+@pytest.fixture
+def pii() -> FakePII:
+    return FakePII(seed=11)
+
+
+def customer_row(pii: FakePII, **overrides) -> dict:
+    row = {
+        "full_name": "Asha Verma",
+        "date_of_birth": date(1990, 4, 12),
+        "pan": pii.pan(),
+        "aadhaar": pii.aadhaar(),
+        "phone": pii.phone(),
+        "city": "Noida",
+        "state": "Uttar Pradesh",
+        "employment_type": "salaried",
+        "monthly_income": Decimal("85000.00"),
+    }
+    row.update(overrides)
+    return row
+
+
+# --- schema --------------------------------------------------------------------
+
+
+def test_lending_schema_has_the_expected_tables(db):
+    rows = db.execute(
+        "SELECT table_name FROM information_schema.tables"
+        " WHERE table_schema = 'lending'"
+    ).fetchall()
+
+    assert {name for (name,) in rows} == LENDING_TABLES
+
+
+def test_every_table_with_updated_at_has_the_trigger(db):
+    with_column = db.execute(
+        "SELECT table_name FROM information_schema.columns"
+        " WHERE table_schema = 'lending' AND column_name = 'updated_at'"
+    ).fetchall()
+    triggers = db.execute(
+        "SELECT trigger_name FROM information_schema.triggers"
+        " WHERE trigger_schema = 'lending'"
+    ).fetchall()
+
+    expected = {f"trg_{table}_updated_at" for (table,) in with_column}
+    assert expected <= {name for (name,) in triggers}
+
+
+# --- customers ---------------------------------------------------------------
+
+
+def test_valid_customer_is_accepted(db, pii):
+    customer_id = insert(db, "customers", customer_row(pii), returning="customer_id")
+
+    assert customer_id > 0
+
+
+CUSTOMER_REJECTIONS = [
+    ({"pan": "ABCDE1234F"}, "ck_customers_pan_synthetic"),
+    ({"pan": "ZZZZA123BC"}, "ck_customers_pan_format"),
+    ({"aadhaar": "123456789012"}, "ck_customers_aadhaar_synthetic"),
+    ({"aadhaar": "01234"}, "ck_customers_aadhaar_format"),
+    ({"phone": "9876543210"}, "ck_customers_phone_synthetic"),
+    ({"phone": "5123"}, "ck_customers_phone_format"),
+    ({"full_name": "   "}, "ck_customers_full_name_not_blank"),
+    ({"employment_type": "student"}, "ck_customers_employment_type"),
+    ({"monthly_income": Decimal(0)}, "ck_customers_monthly_income_positive"),
+]
+
+
+@pytest.mark.parametrize(
+    ("override", "constraint"),
+    CUSTOMER_REJECTIONS,
+    ids=[constraint for _, constraint in CUSTOMER_REJECTIONS],
+)
+def test_bad_customer_values_are_rejected(db, pii, override, constraint):
+    with violates(db, constraint):
+        insert(db, "customers", customer_row(pii, **override), returning="customer_id")
+
+
+@pytest.mark.parametrize("column", ["pan", "aadhaar"])
+def test_two_customers_cannot_share_an_id_number(db, pii, column):
+    first = customer_row(pii)
+    insert(db, "customers", first, returning="customer_id")
+
+    second = customer_row(pii, **{column: first[column]})
+    with violates(db, f"uq_customers_{column}"):
+        insert(db, "customers", second, returning="customer_id")
+
+
+def test_update_refreshes_updated_at(db, pii):
+    long_ago = "2020-01-01T00:00:00+00:00"
+    customer_id = insert(
+        db, "customers", customer_row(pii, updated_at=long_ago), returning="customer_id"
+    )
+
+    db.execute(
+        "UPDATE lending.customers SET city = 'Pune', updated_at = %s"
+        " WHERE customer_id = %s",
+        (long_ago, customer_id),
+    )
+
+    (updated_at,) = db.execute(
+        "SELECT updated_at FROM lending.customers WHERE customer_id = %s",
+        (customer_id,),
+    ).fetchone()
+    assert updated_at.year > 2020, "the trigger must overwrite whatever the UPDATE set"
+
+
+# --- loan_applications -------------------------------------------------------
+
+
+@pytest.fixture
+def customer_id(db, pii) -> int:
+    return insert(db, "customers", customer_row(pii), returning="customer_id")
+
+
+def application_row(customer_id: int, **overrides) -> dict:
+    """A valid, approved LAP application."""
+    row = {
+        "customer_id": customer_id,
+        "product": "LAP",
+        "requested_amount": Decimal("2500000.00"),
+        "tenure_months": 120,
+        "property_value": Decimal("6000000.00"),
+        "bureau_score": 760,
+        "status": "approved",
+        "applied_on": date(2026, 1, 5),
+        "decided_on": date(2026, 1, 12),
+    }
+    row.update(overrides)
+    return row
+
+
+APPLICATION_ACCEPTED = [
+    pytest.param({}, id="lap_approved"),
+    pytest.param(
+        {"product": "PL", "property_value": None, "bureau_score": None},
+        id="pl_new_to_credit",
+    ),
+    pytest.param({"status": "submitted", "decided_on": None}, id="still_submitted"),
+    pytest.param({"decided_on": date(2026, 1, 5)}, id="decided_same_day"),
+    pytest.param({"tenure_months": 6}, id="tenure_6"),
+    pytest.param({"tenure_months": 240}, id="tenure_240"),
+    pytest.param({"bureau_score": 300}, id="bureau_300"),
+    pytest.param({"bureau_score": 900}, id="bureau_900"),
+]
+
+
+@pytest.mark.parametrize("override", APPLICATION_ACCEPTED)
+def test_valid_applications_are_accepted(db, customer_id, override):
+    row = application_row(customer_id, **override)
+
+    assert insert(db, "loan_applications", row, returning="application_id") > 0
+
+
+APPLICATION_REJECTIONS = [
+    pytest.param(
+        {"product": "HL", "property_value": None},
+        "ck_loan_applications_product",
+        id="unknown_product",
+    ),
+    pytest.param(
+        {"requested_amount": Decimal(0)},
+        "ck_loan_applications_requested_amount_positive",
+        id="zero_amount",
+    ),
+    pytest.param(
+        {"tenure_months": 5}, "ck_loan_applications_tenure_range", id="tenure_5"
+    ),
+    pytest.param(
+        {"tenure_months": 241}, "ck_loan_applications_tenure_range", id="tenure_241"
+    ),
+    pytest.param(
+        {"property_value": None},
+        "ck_loan_applications_property_value_iff_lap",
+        id="lap_without_property",
+    ),
+    pytest.param(
+        {"product": "PL"},
+        "ck_loan_applications_property_value_iff_lap",
+        id="pl_with_property",
+    ),
+    pytest.param(
+        {"property_value": Decimal(0)},
+        "ck_loan_applications_property_value_positive",
+        id="zero_property_value",
+    ),
+    pytest.param(
+        {"bureau_score": 299},
+        "ck_loan_applications_bureau_score_range",
+        id="bureau_299",
+    ),
+    pytest.param(
+        {"bureau_score": 901},
+        "ck_loan_applications_bureau_score_range",
+        id="bureau_901",
+    ),
+    pytest.param({"status": "pending"}, "ck_loan_applications_status", id="bad_status"),
+    pytest.param(
+        {"status": "submitted"},
+        "ck_loan_applications_decided_iff_not_submitted",
+        id="submitted_with_decision_date",
+    ),
+    pytest.param(
+        {"decided_on": None},
+        "ck_loan_applications_decided_iff_not_submitted",
+        id="approved_without_decision_date",
+    ),
+    pytest.param(
+        {"decided_on": date(2026, 1, 4)},
+        "ck_loan_applications_decided_after_applied",
+        id="decided_before_applied",
+    ),
+]
+
+
+@pytest.mark.parametrize(("override", "constraint"), APPLICATION_REJECTIONS)
+def test_bad_applications_are_rejected(db, customer_id, override, constraint):
+    with violates(db, constraint):
+        row = application_row(customer_id, **override)
+        insert(db, "loan_applications", row, returning="application_id")
+
+
+def test_application_needs_an_existing_customer(db):
+    with violates(db, "fk_loan_applications_customer"):
+        insert(
+            db,
+            "loan_applications",
+            application_row(customer_id=999_999),
+            returning="application_id",
+        )
+
+
+def test_customer_with_applications_cannot_be_deleted(db, customer_id):
+    insert(
+        db,
+        "loan_applications",
+        application_row(customer_id),
+        returning="application_id",
+    )
+
+    with violates(db, "fk_loan_applications_customer"):
+        db.execute(
+            "DELETE FROM lending.customers WHERE customer_id = %s", (customer_id,)
+        )
