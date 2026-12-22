@@ -48,6 +48,16 @@ poetry run python -m enterprise_platform.db.migrate --status   # what is applied
 poetry run python -m enterprise_platform.db.migrate            # apply pending migrations
 ```
 
+Build the dbt project (from the `dbt/` folder; the DuckDB file `dbt/lendpulse.duckdb` is created on the first run and is not committed):
+
+```bash
+cd dbt
+poetry run dbt deps      # install dbt_utils (pinned in package-lock.yml)
+poetry run dbt debug     # check the profile and the DuckDB connection
+poetry run dbt build     # load seeds, run models and tests
+cd ..
+```
+
 Check that everything works:
 
 ```bash

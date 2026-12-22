@@ -1,0 +1,7 @@
+lendpulse:
+  target : "{{env_var('DBT_TARGET', 'dev')}}"
+  outputs :
+    dev:
+      type : duckdb
+      path : "{{ env_var('DBT_DUCKDB_PATH', 'lendpulse.duckdb') }}"
+      threads: 4

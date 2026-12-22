@@ -61,4 +61,11 @@ minio/
 # PostgreSQL
 postgres_data/
 
+# dbt
+dbt/target/
+dbt/dbt_packages/
+dbt/*.duckdb
+dbt/*.duckdb.wal
+dbt/.user.yml
+
 
