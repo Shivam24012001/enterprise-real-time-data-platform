@@ -1,0 +1,25 @@
+seeds:
+  - name: products
+    description: Loan products LendPulse offers. Matches the product CHECK in lending.loan_applications.
+    config:
+      column_types:
+        product_code: varchar
+        product_name: varchar
+        is_secured: boolean
+    columns:
+      - name: product_code
+        description: Short code used in the source system.
+        data_tests:
+          - unique
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ["LAP", "PL"]
+      - name: is_secured
+        description: True when the loan is backed by collateral (LAP is secured by property).
+        data_tests:
+          - not_null
+    data_tests:
+      - dbt_utils.expression_is_true:
+          arguments:
+            expression: "product_code = upper(product_code)"

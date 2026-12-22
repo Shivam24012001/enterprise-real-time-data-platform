@@ -1,0 +1,17 @@
+name: lendpulse
+version: "0.2.0"
+profile: lendpulse
+
+flags:
+  send_anonymous_usage_stats: false
+
+models:
+  lendpulse:
+    staging:
+      +materialized: view
+    intermediate:
+      +materialized: view
+    marts:
+      +materialized: table
+
+
