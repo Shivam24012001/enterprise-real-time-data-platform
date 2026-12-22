@@ -23,9 +23,7 @@ It is built in public, one story at a time: every story is a GitHub issue on the
 | Spark reading | JSON read in PERMISSIVE mode; malformed records are quarantined with their raw text, source file and reason | `processing/reader.py`, `processing/quarantine.py` |
 | Data quality | Required columns, null counts and duplicates; a failed check raises `DataQualityError` naming the column and count | `processing/quality/` |
 | Lending database | Postgres schema of a simulated NBFC: customers, applications, loans, EMI schedule, NACH mandates, repayments, bounces, collections. Applied by a migration runner (ordered, one transaction per file, checksummed). See [docs/erd.md](docs/erd.md) | `db/migrations/`, `db/migrate.py` |
-
 | dbt project | dbt Core on DuckDB (a local, file-based warehouse): staging, intermediate and marts layers, `dbt_utils`, and a `products` seed with tests. Settings come from `env_var()`, so the same project can later point at Snowflake | `dbt/` |
-
 | Synthetic PII | Seeded fake PAN, Aadhaar and phone numbers that can never be real; the database rejects anything else | `simulator/fake_pii.py` |
 | Tests | pytest suite and ruff linting. Database tests run in a throwaway Postgres database and are skipped if Postgres is not running | `tests/` |
 
