@@ -36,7 +36,7 @@ class Instalment:
 
 def to_paise(amount: Decimal) -> Decimal:
     """Round to two decimals, half up: 10.005 -> 10.01."""
-    # Hint: Decimal has .quantize(); give it PAISA and rounding=ROUND_HALF_UP.
+
     return amount.quantize(PAISA, ROUND_HALF_UP)
 
     raise NotImplementedError
@@ -44,8 +44,8 @@ def to_paise(amount: Decimal) -> Decimal:
 
 def monthly_rate(annual_rate_pct: Decimal) -> Decimal:
     """10.5 (% a year) -> 0.00875 (a month)."""
-    return annual_rate_pct/12/100
-    # Hint: divide by 12 for the month and by 100 for the percent. Keep it Decimal.
+    return annual_rate_pct / 12 / 100
+
     raise NotImplementedError
 
 
@@ -53,21 +53,19 @@ def monthly_emi(
     principal: Decimal, annual_rate_pct: Decimal, tenure_months: int
 ) -> Decimal:
     """The fixed monthly instalment, rounded to the paisa."""
-    # 1. Raise ValueError for what lending.loans would reject:
-    if principal<=0:
+
+    if principal <= 0:
         raise ValueError(f"Principal must be positive, got {principal}")
-    if not 0 <annual_rate_pct <50:
-        raise ValueError(f"rate must be above 50 and below 0, got {annual_rate_pct}")
-    if tenure_months<=0:
+    if not 0 < annual_rate_pct < 50:
+        raise ValueError(f"rate must be above 0 and below 50, got {annual_rate_pct}")
+    if tenure_months <= 0:
         raise ValueError(f"tenure must be positive, got {tenure_months}")
 
-    r=monthly_rate(annual_rate_pct)
-    growth=(1+r)**tenure_months
+    r = monthly_rate(annual_rate_pct)
+    growth = (1 + r) ** tenure_months
 
-    return to_paise(principal*r*growth/(growth-1))
-    #    principal <= 0, rate not above 0 and below 50, tenure <= 0.
-    # 2. r = monthly_rate(...); growth = (1 + r) ** tenure_months
-    # 3. Apply the formula in the module docstring, then to_paise().
+    return to_paise(principal * r * growth / (growth - 1))
+
     raise NotImplementedError
 
 
@@ -77,16 +75,12 @@ def add_months(start: date, months: int) -> date:
     add_months(date(2026, 1, 31), 1) -> date(2026, 2, 28)
 
     """
-    index=(start.month-1)+months
-    year=start.year+index//12
-    month=index%12+1
-    last_day=calendar.monthrange(year,month)[1]
-    return date(year, month,min(start.day,last_day))
+    index = (start.month - 1) + months
+    year = start.year + index // 12
+    month = index % 12 + 1
+    last_day = calendar.monthrange(year, month)[1]
+    return date(year, month, min(start.day, last_day))
 
-    # 1. Count months from January of start.year: (start.month - 1) + months.
-    # 2. // 12 gives the years to add; % 12 + 1 gives the month (1 to 12).
-    # 3. calendar.monthrange(year, month)[1] is the last day of that month.
-    # 4. Use the smaller of start.day and that last day.
     raise NotImplementedError
 
 
@@ -106,25 +100,18 @@ def _amortise(
     """
     rows: list[Instalment] = []
     number = first_no
-    while balance>0:
-        interest=to_paise(balance*rate)
-        principal=emi-interest
-        if principal>=balance or number==last_no:
-            principal=balance
-        closing=balance-principal
-        due=add_months(first_due,number-first_no)
-        rows.append(Instalment(number,due,balance,principal,interest, closing))
-        balance=closing
-        number+=1
+    while balance > 0:
+        interest = to_paise(balance * rate)
+        principal = emi - interest
+        if principal >= balance or number == last_no:
+            principal = balance
+        closing = balance - principal
+        due = add_months(first_due, number - first_no)
+        rows.append(Instalment(number, due, balance, principal, interest, closing))
+        balance = closing
+        number += 1
     return rows
-    # Loop while balance > 0:
-    #   interest  = to_paise(balance * rate)
-    #   principal = emi - interest
-    #   If principal >= balance, or this is last_no: principal = balance
-    #   (the last instalment clears whatever is left, rounding included).
-    #   closing   = balance - principal
-    #   due date  = add_months(first_due, number - first_no)
-    #   Append an Instalment, then continue with balance = closing.
+
     raise NotImplementedError
 
 
@@ -135,7 +122,7 @@ def build_schedule(
     first_emi_date: date,
 ) -> list[Instalment]:
     """The full schedule: one row per month, exactly `tenure_months` rows."""
-    emi=monthly_emi(principal, annual_rate_pct,tenure_months)
+    emi = monthly_emi(principal, annual_rate_pct, tenure_months)
     return _amortise(
         balance=principal,
         rate=monthly_rate(annual_rate_pct),
@@ -144,10 +131,6 @@ def build_schedule(
         first_due=first_emi_date,
         last_no=tenure_months,
     )
-
-    # monthly_emi(...) for the EMI, then _amortise from instalment 1,
-    # with last_no = tenure_months.
-
 
 
 def apply_part_prepayment(
